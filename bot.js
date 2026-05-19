@@ -1,83 +1,98 @@
 const TelegramBot = require('node-telegram-bot-api');
-const sqlite3 = require('sqlite3').verbose();
-const fs = require('fs');
-const path = require('path');
 const cron = require('node-cron');
+const sqlite3 = require('sqlite3').verbose();
+const express = require('express');
+const fs = require('fs');
 
-const token = '8877275252:AAE3232GTgkezRGKY1FHmDoRMiRZCU0RVAQ';
-const bot = new TelegramBot(token, { polling: true });
+const app = express();
 
-console.log("Бот запущен");
-
-const ADMIN_ID = 1262666901;
-
-// ===== DB =====
-const db = new sqlite3.Database('./bot.db');
-
-db.serialize(() => {
-  db.run(`CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY,
-    name TEXT,
-    count INTEGER DEFAULT 0
-  )`);
-
-  db.run(`CREATE TABLE IF NOT EXISTS favorites (
-    id INTEGER,
-    text TEXT
-  )`);
+// ===== WEB SERVER FOR RENDER =====
+app.get('/', (req, res) => {
+  res.send('Ansar Bot работает');
 });
 
-// ===== LOAD AYATS =====
-function loadAyats() {
-  return JSON.parse(fs.readFileSync('./ayats.json', 'utf8'));
-}
+app.listen(process.env.PORT || 3000, () => {
+  console.log('Web server started');
+});
 
-let ayats = loadAyats();
+// ===== TOKEN =====
+const token = '8877275252:AAE3232GTgkezRGKY1FHmDoRMiRZCU0RVAQ';
 
-// ===== THEME IMAGES =====
-const themeImages = {
-  stress: "stress.jpg",
-  rizq: "rizq.jpg",
-  patience: "patience.jpg",
-  namaz: "namaz.jpg"
-};
+// ===== BOT =====
+const bot = new TelegramBot(token, { polling: true });
 
-// ===== BUTTONS =====
-const buttons = {
-  stress: "😔 Тревога",
-  rizq: "💰 Ризк",
-  patience: "🤲 Терпение",
-  namaz: "🕌 Намаз"
-};
+console.log('Бот запущен');
 
-const reverseButtons = {
-  "😔 Тревога": "stress",
-  "💰 Ризк": "rizq",
-  "🤲 Терпение": "patience",
-  "🕌 Намаз": "namaz"
-};
+// ===== DATABASE =====
+const db = new sqlite3.Database('./database.db');
 
-// ===== QUEUE (без повторов внутри темы) =====
-const queues = {};
+db.serialize(() => {
+  db.run(`
+    CREATE TABLE IF NOT EXISTS users (
+      chat_id INTEGER PRIMARY KEY,
+      favorites TEXT DEFAULT '[]'
+    )
+  `);
+});
 
-function shuffle(arr) {
-  return arr.sort(() => Math.random() - 0.5);
-}
+// ===== USERS =====
+const users = new Set();
 
-function getNext(theme) {
-  if (!queues[theme] || queues[theme].length === 0) {
-    queues[theme] = shuffle([...ayats[theme]]);
+// ===== АЯТЫ =====
+const ayats = [
+  {
+    text: "Воистину, с тягостью — облегчение.",
+    source: "Коран 94:6",
+    explanation: "После трудностей приходит облегчение.",
+    theme: "Терпение",
+    image: "./images/patience.jpg"
+  },
+  {
+    text: "Аллах не возлагает на душу сверх её возможностей.",
+    source: "Коран 2:286",
+    explanation: "Ты справишься с тем, что тебе дано.",
+    theme: "Сила",
+    image: "./images/strength.jpg"
+  },
+  {
+    text: "Поминайте Меня, и Я буду помнить вас.",
+    source: "Коран 2:152",
+    explanation: "Всегда поминай Аллаха.",
+    theme: "Зикр",
+    image: "./images/zikr.jpg"
+  },
+  {
+    text: "Поистине, Аллах любит терпеливых.",
+    source: "Коран 3:146",
+    explanation: "Терпение — качество любимых Аллахом.",
+    theme: "Терпение",
+    image: "./images/patience.jpg"
   }
-  return queues[theme].shift();
+];
+
+// ===== СОХРАНЕНИЕ ПОЛЬЗОВАТЕЛЯ =====
+function saveUser(chatId) {
+  users.add(chatId);
+
+  db.run(
+    `INSERT OR IGNORE INTO users (chat_id) VALUES (?)`,
+    [chatId]
+  );
 }
 
-// ===== MENU =====
-function menu(id) {
-  bot.sendMessage(id, "📱 Главное меню:", {
+// ===== СЛУЧАЙНЫЙ АЯТ =====
+function getRandomAyat() {
+  return ayats[Math.floor(Math.random() * ayats.length)];
+}
+
+// ===== ГЛАВНОЕ МЕНЮ =====
+function sendMainMenu(chatId) {
+  bot.sendMessage(chatId, '☪️ Добро пожаловать в Ansar Bot', {
     reply_markup: {
       keyboard: [
-        ["📖 Аяты"],
-        ["⭐ Избранное", "🧠 Профиль"]
+        ['📖 Аят дня'],
+        ['⭐ Избранное', '👤 Профиль'],
+        ['📚 Темы']
       ],
       resize_keyboard: true
     }
@@ -86,114 +101,223 @@ function menu(id) {
 
 // ===== START =====
 bot.onText(/\/start/, (msg) => {
+  const chatId = msg.chat.id;
 
-  db.run(`INSERT OR IGNORE INTO users (id, name, count) VALUES (?, ?, 0)`,
-    [msg.chat.id, msg.chat.first_name]);
+  saveUser(chatId);
 
-  menu(msg.chat.id);
+  sendMainMenu(chatId);
 });
 
-// ===== MAIN =====
-bot.on('message', (msg) => {
+// ===== ОБРАБОТКА КНОПОК =====
+bot.on('message', async (msg) => {
+  const chatId = msg.chat.id;
+  const text = msg.text;
 
-  if (!msg.text) return;
+  saveUser(chatId);
 
-  const id = msg.chat.id;
-  const text = msg.text.trim();
+  // ===== АЯТ ДНЯ =====
+  if (text === '📖 Аят дня') {
 
-  // MENU
-  if (text === "📖 Аяты") {
-    return bot.sendMessage(id, "Выбери тему:", {
+    const a = getRandomAyat();
+
+    if (fs.existsSync(a.image)) {
+      await bot.sendPhoto(
+        chatId,
+        a.image,
+        {
+          caption:
+`📖 Аят дня
+
+${a.text}
+
+📚 ${a.source}
+
+💡 ${a.explanation}
+
+🕌 Тема: ${a.theme}`
+        }
+      );
+    } else {
+      await bot.sendMessage(
+        chatId,
+`📖 Аят дня
+
+${a.text}
+
+📚 ${a.source}
+
+💡 ${a.explanation}
+
+🕌 Тема: ${a.theme}`
+      );
+    }
+  }
+
+  // ===== ПРОФИЛЬ =====
+  if (text === '👤 Профиль') {
+
+    db.get(
+      `SELECT favorites FROM users WHERE chat_id = ?`,
+      [chatId],
+      (err, row) => {
+
+        let favs = [];
+
+        if (row && row.favorites) {
+          favs = JSON.parse(row.favorites);
+        }
+
+        bot.sendMessage(
+          chatId,
+`👤 Ваш профиль
+
+⭐ Избранных аятов: ${favs.length}
+
+🕌 Ansar Bot Pro`
+        );
+      }
+    );
+  }
+
+  // ===== ИЗБРАННОЕ =====
+  if (text === '⭐ Избранное') {
+
+    db.get(
+      `SELECT favorites FROM users WHERE chat_id = ?`,
+      [chatId],
+      (err, row) => {
+
+        let favs = [];
+
+        if (row && row.favorites) {
+          favs = JSON.parse(row.favorites);
+        }
+
+        if (favs.length === 0) {
+          bot.sendMessage(chatId, '⭐ Избранных аятов пока нет');
+          return;
+        }
+
+        let message = '⭐ Ваши избранные аяты:\n\n';
+
+        favs.forEach((f, index) => {
+          message += `${index + 1}. ${f}\n\n`;
+        });
+
+        bot.sendMessage(chatId, message);
+      }
+    );
+  }
+
+  // ===== ТЕМЫ =====
+  if (text === '📚 Темы') {
+
+    bot.sendMessage(chatId, 'Выберите тему:', {
       reply_markup: {
         keyboard: [
-          [buttons.stress, buttons.rizq],
-          [buttons.patience, buttons.namaz],
-          ["⬅️ Назад"]
+          ['🕌 Терпение', '💰 Ризк'],
+          ['❤️ Вера', '🤲 Дуа'],
+          ['⬅️ Назад']
         ],
         resize_keyboard: true
       }
     });
   }
 
-  if (text === "⬅️ Назад") return menu(id);
-
-  // PROFILE
-  if (text === "🧠 Профиль") {
-    db.get(`SELECT * FROM users WHERE id = ?`, [id], (err, row) => {
-      bot.sendMessage(id,
-`👤 Профиль
-
-Имя: ${msg.chat.first_name}
-Просмотрено: ${row?.count || 0}`);
-    });
-    return;
+  // ===== НАЗАД =====
+  if (text === '⬅️ Назад') {
+    sendMainMenu(chatId);
   }
 
-  // FAVORITES
-  if (text === "⭐ Избранное") {
-    db.all(`SELECT text FROM favorites WHERE id = ?`, [id], (err, rows) => {
-      if (!rows.length) return bot.sendMessage(id, "⭐ Пусто");
-      bot.sendMessage(id, rows.map(r => r.text).join("\n\n"));
-    });
-    return;
-  }
+  // ===== ТЕРПЕНИЕ =====
+  if (text === '🕌 Терпение') {
 
-  // THEMES
-  const theme = reverseButtons[text];
+    const filtered = ayats.filter(a => a.theme === 'Терпение');
 
-  if (theme) {
+    const a = filtered[Math.floor(Math.random() * filtered.length)];
 
-    const a = getNext(theme);
-
-    db.run(`UPDATE users SET count = count + 1 WHERE id = ?`, [id]);
-
-    const imgPath = path.join(__dirname, "images", themeImages[theme]);
-
-    return bot.sendPhoto(id, imgPath, {
-      caption:
-`📖 Аят
-
-${a.arabic}
+    bot.sendMessage(
+      chatId,
+`🕌 Тема: Терпение
 
 ${a.text}
 
-${a.source}`
-    });
+📚 ${a.source}
+
+💡 ${a.explanation}`
+    );
+  }
+
+  // ===== ДОБАВИТЬ В ИЗБРАННОЕ =====
+  if (text === '/fav') {
+
+    const a = getRandomAyat();
+
+    db.get(
+      `SELECT favorites FROM users WHERE chat_id = ?`,
+      [chatId],
+      (err, row) => {
+
+        let favs = [];
+
+        if (row && row.favorites) {
+          favs = JSON.parse(row.favorites);
+        }
+
+        favs.push(a.text);
+
+        db.run(
+          `UPDATE users SET favorites = ? WHERE chat_id = ?`,
+          [JSON.stringify(favs), chatId]
+        );
+
+        bot.sendMessage(chatId, '⭐ Аят добавлен в избранное');
+      }
+    );
   }
 });
 
-// ===== DAILY NOTIFICATION 10:30 =====
+// ===== ЕЖЕДНЕВНЫЙ АЯТ =====
 cron.schedule('30 10 * * *', () => {
 
-  console.log("📢 Рассылка аята дня");
+  console.log('Рассылка аятов...');
 
-  db.all(`SELECT id FROM users`, [], (err, users) => {
+  users.forEach((chatId) => {
 
-    if (!users) return;
+    const a = getRandomAyat();
 
-    const allAyats = [];
+    if (fs.existsSync(a.image)) {
 
-    Object.keys(ayats).forEach(theme => {
-      ayats[theme].forEach(a => {
-        allAyats.push(a);
-      });
-    });
-
-    users.forEach(u => {
-
-      const a = allAyats[Math.floor(Math.random() * allAyats.length)];
-
-      bot.sendMessage(u.id,
-`🌙 Аят дня
-
-${a.arabic}
+      bot.sendPhoto(
+        chatId,
+        a.image,
+        {
+          caption:
+`🌙 Ежедневный аят
 
 ${a.text}
 
-${a.source}`).catch(() => {});
-    });
+📚 ${a.source}
+
+💡 ${a.explanation}`
+        }
+      );
+
+    } else {
+
+      bot.sendMessage(
+        chatId,
+`🌙 Ежедневный аят
+
+${a.text}
+
+📚 ${a.source}
+
+💡 ${a.explanation}`
+      );
+    }
   });
 
 }, {
-  timezone: "Europe/Vilnius"
+  timezone: "Europe/Moscow"
 });
